@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 import json
 from pathlib import Path
 import re
@@ -90,8 +91,12 @@ def parse_pubmed_efetch_xml(xml_text: str | bytes) -> list[CanonicalSourceItem]:
             if element is not None and (publication_date := _pubmed_date(element)):
                 break
         journal = _text(article.find("Journal/Title")) or _text(article.find("Book/BookTitle"))
-        article_ids = record.findall(".//ArticleIdList/ArticleId")
-        doi = next((_text(item) for item in article_ids if item.get("IdType") == "doi"), "")
+        article_ids = record.findall("PubmedData/ArticleIdList/ArticleId[@IdType='doi']")
+        doi = next(filter(None, map(_text, article_ids)), "")
+        if not doi:
+            locations = article.findall("ELocationID[@EIdType='doi']")
+            valid_locations = (_text(item) for item in locations if item.get("ValidYN") != "N")
+            doi = next(filter(None, valid_locations), "")
         items.append(CanonicalSourceItem(
             source_uid=f"pmid:{identifier}",
             source_kind="pubmed",
@@ -199,6 +204,10 @@ def _retry_delay(error: HTTPError) -> float:
     return 0.0
 
 
+class AdapterRequestError(RuntimeError):
+    """A live literature request failed and cannot be retried further."""
+
+
 class _LiveAdapter:
     def __init__(self, *, min_interval_seconds: float, retries: int, timeout: float):
         if min_interval_seconds < 0 or retries < 0 or timeout <= 0:
@@ -223,11 +232,11 @@ class _LiveAdapter:
             except HTTPError as error:
                 error.close()
                 if attempt == self.retries or (error.code != 429 and not 500 <= error.code <= 599):
-                    raise
+                    raise AdapterRequestError(f"HTTP request failed with status {error.code}") from error
                 retry_after = _retry_delay(error)
-            except (URLError, TimeoutError):
+            except (URLError, IncompleteRead, ConnectionResetError, TimeoutError) as error:
                 if attempt == self.retries:
-                    raise
+                    raise AdapterRequestError(f"HTTP request failed ({type(error).__name__})") from error
             time.sleep(max(retry_after, 0.5 * 2 ** attempt))
         raise AssertionError("unreachable retry state")
 

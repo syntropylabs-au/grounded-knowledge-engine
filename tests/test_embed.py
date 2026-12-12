@@ -9,6 +9,7 @@ from grounded_kg.embed import (
     OllamaEmbedder,
     OpenAICompatibleEmbedder,
     cosine,
+    embedding_identity,
     hybrid_match_concepts,
 )
 
@@ -23,21 +24,31 @@ class EmbeddingTests(unittest.TestCase):
         self.assertEqual(cosine([float("nan")], [1]), 0.0)
         self.assertIsNone(NullEmbedder().embed("text"))
 
-    @patch("grounded_kg.embed.urlopen")
-    def test_http_contracts(self, urlopen):
-        urlopen.side_effect = [
+    @patch("grounded_kg.embed.open_http")
+    def test_http_contracts(self, open_http):
+        open_http.side_effect = [
             BytesIO(b'{"data": [{"embedding": [1, 2]}]}'),
             BytesIO(b'{"embedding": [3, 4]}'),
         ]
         provider = OpenAICompatibleEmbedder("https://example.org/v1/", "embed")
         self.assertEqual(provider.embed("text"), [1, 2])
-        request = urlopen.call_args.args[0]
+        request = open_http.call_args.args[0]
         self.assertEqual(request.full_url, "https://example.org/v1/embeddings")
         self.assertEqual(json.loads(request.data), {"model": "embed", "input": "text"})
         self.assertEqual(OllamaEmbedder().embed("text"), [3, 4])
-        request = urlopen.call_args.args[0]
+        request = open_http.call_args.args[0]
         self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/embeddings")
         self.assertEqual(json.loads(request.data), {"model": "nomic-embed-text", "prompt": "text"})
+
+    def test_embedding_identity_uses_provider_and_model(self):
+        first = OpenAICompatibleEmbedder("https://example.org/v1", "shared-model")
+        same_space = OpenAICompatibleEmbedder("https://other.example/v1", "shared-model")
+        other_model = OpenAICompatibleEmbedder("https://example.org/v1", "another-model")
+        other_provider = OllamaEmbedder("shared-model")
+        self.assertEqual(embedding_identity(first.embed), embedding_identity(same_space.embed))
+        self.assertNotEqual(embedding_identity(first.embed), embedding_identity(other_model.embed))
+        self.assertNotEqual(embedding_identity(first.embed), embedding_identity(other_provider.embed))
+        self.assertIsNone(embedding_identity(lambda _: [1, 0]))
 
 
 class HybridRetrievalTests(unittest.TestCase):
@@ -74,6 +85,22 @@ class HybridRetrievalTests(unittest.TestCase):
         self.assertAlmostEqual(rows[1]["score"], 0.28)
         self.assertEqual(rows[1]["cosine_score"], -1.0)
         self.assertEqual(rows[0]["body"], "Look up records")
+
+    @patch("grounded_kg.embed._post_json", return_value={"embedding": [1, 0]})
+    def test_hybrid_only_compares_embeddings_from_matching_provider_and_model(self, _post_json):
+        embedder = OllamaEmbedder("model-a")
+        identity = embedding_identity(embedder.embed)
+        self.conn.execute("UPDATE concepts SET embedding_identity = ? WHERE concept_id = 'c'", (identity,))
+        self.conn.execute(
+            "UPDATE concepts SET embedding_identity = ? WHERE concept_id = 'b'",
+            (embedding_identity(OllamaEmbedder("model-b").embed),),
+        )
+        rows = hybrid_match_concepts(self.conn, "archive", embed_fn=embedder.embed)
+        self.assertEqual(rows[0]["concept_id"], "c")
+        self.assertEqual(rows[0]["cosine_score"], 1.0)
+        self.assertTrue(all(row["cosine_score"] == 0.0 for row in rows[1:]))
+        fallback = hybrid_match_concepts(self.conn, "archive", embed_fn=OllamaEmbedder("model-c").embed)
+        self.assertEqual(fallback, hybrid_match_concepts(self.conn, "archive"))
 
 
 if __name__ == "__main__":

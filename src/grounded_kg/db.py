@@ -6,22 +6,11 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS concepts (
-    concept_id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    core_idea TEXT NOT NULL,
-    body TEXT NOT NULL,
-    body_hash TEXT NOT NULL,
-    embedding_json TEXT NOT NULL DEFAULT '[]',
-    topics_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS concepts_fts USING fts5(
-    concept_id UNINDEXED, title, core_idea, body
-);
+TERMINAL_SOURCE_STATUSES = ("ok", "skipped_empty", "skipped_screen")
+
+_SOURCES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
-    source_uid TEXT PRIMARY KEY,
+    source_uid TEXT NOT NULL,
     source_kind TEXT NOT NULL,
     source_version TEXT NOT NULL DEFAULT '1',
     license TEXT NOT NULL DEFAULT '',
@@ -33,19 +22,41 @@ CREATE TABLE IF NOT EXISTS sources (
     status TEXT NOT NULL,
     decisions_json TEXT NOT NULL DEFAULT '[]',
     error_detail TEXT NOT NULL DEFAULT '',
-    processed_at TEXT NOT NULL
+    processed_at TEXT NOT NULL,
+    PRIMARY KEY(source_uid, source_version)
 );
+"""
+
+_CONTRIBUTIONS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS contributions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     concept_id TEXT NOT NULL,
     source_uid TEXT NOT NULL,
+    source_version TEXT NOT NULL DEFAULT '1',
     claim_summary TEXT NOT NULL,
     evidence_quote TEXT NOT NULL,
     limits_text TEXT NOT NULL,
     citation TEXT NOT NULL,
     decision_value REAL NOT NULL,
     created_at TEXT NOT NULL,
-    UNIQUE(concept_id, source_uid, claim_summary)
+    UNIQUE(concept_id, source_uid, source_version, claim_summary)
+);
+"""
+
+_SCHEMA = _SOURCES_SCHEMA + _CONTRIBUTIONS_SCHEMA + """
+CREATE TABLE IF NOT EXISTS concepts (
+    concept_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    core_idea TEXT NOT NULL,
+    body TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    embedding_json TEXT NOT NULL DEFAULT '[]',
+    embedding_identity TEXT,
+    topics_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS concepts_fts USING fts5(
+    concept_id UNINDEXED, title, core_idea, body
 );
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,6 +87,7 @@ def connect(db_path):
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(_SCHEMA)
+        _migrate_schema(conn)
     except BaseException:
         conn.close()
         raise
@@ -104,23 +116,55 @@ def write_transaction(conn):
             raise
 
 
+def _migrate_schema(conn):
+    with write_transaction(conn):
+        source_columns = {row["name"]: row for row in conn.execute("PRAGMA table_info(sources)")}
+        if not source_columns["source_version"]["pk"]:
+            conn.execute("ALTER TABLE sources RENAME TO legacy_sources")
+            conn.execute(_SOURCES_SCHEMA)
+            conn.execute("INSERT INTO sources SELECT * FROM legacy_sources")
+            conn.execute("DROP TABLE legacy_sources")
+
+        receipt_columns = {row["name"] for row in conn.execute("PRAGMA table_info(contributions)")}
+        if "source_version" not in receipt_columns:
+            conn.execute("ALTER TABLE contributions RENAME TO legacy_contributions")
+            conn.execute(_CONTRIBUTIONS_SCHEMA)
+            conn.execute(
+                """INSERT INTO contributions (
+                       id, concept_id, source_uid, source_version, claim_summary,
+                       evidence_quote, limits_text, citation, decision_value, created_at
+                   ) SELECT receipt.id, receipt.concept_id, receipt.source_uid,
+                            COALESCE(source.source_version, '1'), receipt.claim_summary,
+                            receipt.evidence_quote, receipt.limits_text, receipt.citation,
+                            receipt.decision_value, receipt.created_at
+                     FROM legacy_contributions AS receipt LEFT JOIN sources AS source
+                       ON source.source_uid = receipt.source_uid""",
+            )
+            conn.execute("DROP TABLE legacy_contributions")
+
+        concept_columns = {row["name"] for row in conn.execute("PRAGMA table_info(concepts)")}
+        if "embedding_identity" not in concept_columns:
+            conn.execute("ALTER TABLE concepts ADD COLUMN embedding_identity TEXT")
+
+
 def upsert_concept(
     conn, concept_id, *, title, core_idea, body, body_hash,
-    embedding=(), topics=(), updated_at=None,
+    embedding=(), embedding_identity=None, topics=(), updated_at=None,
 ):
     with write_transaction(conn):
         conn.execute(
             """INSERT INTO concepts (
                    concept_id, title, core_idea, body, body_hash, embedding_json,
-                   topics_json, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   embedding_identity, topics_json, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (concept_id) DO UPDATE SET
                    title=excluded.title, core_idea=excluded.core_idea,
                    body=excluded.body, body_hash=excluded.body_hash,
                    embedding_json=excluded.embedding_json,
+                   embedding_identity=excluded.embedding_identity,
                    topics_json=excluded.topics_json, updated_at=excluded.updated_at""",
             (concept_id, title, core_idea, body, body_hash, json.dumps(list(embedding or ())),
-             json.dumps(list(topics)), updated_at or utc_now()),
+             embedding_identity, json.dumps(list(topics)), updated_at or utc_now()),
         )
         conn.execute("DELETE FROM concepts_fts WHERE concept_id = ?", (concept_id,))
         conn.execute(
@@ -129,33 +173,45 @@ def upsert_concept(
         )
 
 
-def contribution_exists(conn, concept_id, source_uid, claim_summary):
+def remove_stale_concepts(conn, valid_concept_ids):
+    valid_concept_ids = set(valid_concept_ids)
+    for table in ("concepts", "concepts_fts"):
+        stale_ids = {row[0] for row in conn.execute(f"SELECT concept_id FROM {table}")} - valid_concept_ids
+        conn.executemany(f"DELETE FROM {table} WHERE concept_id = ?", ((key,) for key in stale_ids))
+
+
+def contribution_exists(conn, concept_id, source_uid, claim_summary, *, source_version="1"):
     return conn.execute(
         """SELECT 1 FROM contributions
-           WHERE concept_id = ? AND source_uid = ? AND claim_summary = ?""",
-        (concept_id, source_uid, claim_summary),
+           WHERE concept_id = ? AND source_uid = ? AND source_version = ? AND claim_summary = ?""",
+        (concept_id, source_uid, source_version, claim_summary),
     ).fetchone() is not None
 
 
 def record_contribution(
     conn, concept_id, source_uid, claim_summary, evidence_quote, limits_text,
-    citation, decision_value, created_at=None,
+    citation, decision_value, created_at=None, *, source_version="1",
 ):
     cursor = conn.execute(
         """INSERT OR IGNORE INTO contributions (
-               concept_id, source_uid, claim_summary, evidence_quote, limits_text,
+               concept_id, source_uid, source_version, claim_summary, evidence_quote, limits_text,
                citation, decision_value, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (concept_id, source_uid, claim_summary, evidence_quote, limits_text,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (concept_id, source_uid, source_version, claim_summary, evidence_quote, limits_text,
          citation, decision_value, created_at or utc_now()),
     )
     return cursor.rowcount == 1
 
 
 def load_processed_source_uids(conn):
+    return {uid for uid, _ in load_processed_source_keys(conn)}
+
+
+def load_processed_source_keys(conn):
     return {
-        row["source_uid"]
+        (row["source_uid"], row["source_version"])
         for row in conn.execute(
-            "SELECT source_uid FROM sources WHERE status IN ('ok', 'skipped_empty', 'skipped_screen')"
+            "SELECT source_uid, source_version FROM sources WHERE status IN (?, ?, ?)",
+            TERMINAL_SOURCE_STATUSES,
         )
     }

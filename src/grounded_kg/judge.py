@@ -10,8 +10,11 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
+from difflib import SequenceMatcher
 from typing import Any, Protocol
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from .http_utils import open_http
 
 Decision = dict[str, Any]
 AuditFunction = Callable[[Any, Decision], str | Mapping[str, Any] | None]
@@ -138,15 +141,24 @@ class SubprocessCLIBackend:
         self.timeout = timeout
 
     def judge(self, item: Any, candidate_concepts: Sequence[Any]) -> Any:
-        result = subprocess.run(
-            self.command,
-            input=json.dumps(_request_payload(item, candidate_concepts)),
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=self.timeout,
-        )
-        return json.loads(result.stdout)
+        try:
+            result = subprocess.run(
+                self.command,
+                input=json.dumps(_request_payload(item, candidate_concepts)),
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=self.timeout,
+            )
+        except subprocess.CalledProcessError as exc:
+            message = f"SubprocessCLIBackend exited with status {exc.returncode}"
+        except subprocess.TimeoutExpired:
+            message = f"SubprocessCLIBackend timed out after {self.timeout} seconds"
+        except OSError as exc:
+            message = f"SubprocessCLIBackend could not start (OS error {exc.errno})"
+        else:
+            return json.loads(result.stdout)
+        raise RuntimeError(message)
 
 
 class OpenAICompatibleJudge:
@@ -178,7 +190,7 @@ class OpenAICompatibleJudge:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         request = Request(self.endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers)
-        with urlopen(request, timeout=self.timeout) as response:
+        with open_http(request, timeout=self.timeout) as response:
             message = json.load(response)["choices"][0]["message"]
         return json.loads(message["content"])
 
@@ -293,13 +305,54 @@ def _words(value: str) -> list[str]:
     return re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value).casefold())
 
 
+_QUOTE_TOKENS = re.compile(
+    r"(?:[<>]=?|=)?\s*[+-]?\s*(?:\d+(?:[.,]\d+)*|\.\d+)"
+    r"(?:e[+-]?\d+)?(?![^\W_])(?:\s*%)?"
+    r"|[^\W_]+|[<>]=?|[=+%\-]"
+)
+_QUOTE_SYMBOLS = str.maketrans({"−": "-", "≤": "<=", "≥": ">="})
+_QUANTITATIVE = re.compile(r"[\d+<=>%\-]")
+
+
+def _quote_tokens(value: str) -> list[str]:
+    normalized = unicodedata.normalize("NFKC", value).casefold().translate(_QUOTE_SYMBOLS)
+    return ["".join(token.split()) for token in _QUOTE_TOKENS.findall(normalized)]
+
+
+def _quantities_agree(quote_tokens: list[str], corpus_tokens: list[str]) -> bool:
+    def contains_quantity(tokens):
+        return any(_QUANTITATIVE.search(token) for token in tokens)
+
+    if not (contains_quantity(quote_tokens) or contains_quantity(corpus_tokens)):
+        return True
+
+    # A numeric match must retain local context. Also check gaps between matched
+    # spans so that dropping a condition or measurement cannot pass as an edit.
+    matches = [
+        match for match in SequenceMatcher(None, quote_tokens, corpus_tokens).get_matching_blocks()
+        if match.size >= 4
+    ]
+    if not matches:
+        return False
+    quote_end = 0
+    corpus_end = matches[0].b
+    for quote_start, corpus_start, size in matches:
+        if (
+            contains_quantity(quote_tokens[quote_end:quote_start])
+            or contains_quantity(corpus_tokens[corpus_end:corpus_start])
+        ):
+            return False
+        quote_end, corpus_end = quote_start + size, corpus_start + size
+    return not contains_quantity(quote_tokens[quote_end:])
+
+
 def verify_quote_in_corpus(quote: str, corpus: str) -> tuple[bool, str]:
-    """Check for a normalized exact match or at least 70% four-word overlap."""
-    quote_words = _words(quote)
-    corpus_words = _words(corpus)
+    """Check normalized whole tokens, preserving quantities in approximate matches."""
+    quote_words = _quote_tokens(quote)
+    corpus_words = _quote_tokens(corpus)
     normalized_quote = " ".join(quote_words)
     normalized_corpus = " ".join(corpus_words)
-    if len(normalized_quote) >= 12 and normalized_quote in normalized_corpus:
+    if len(normalized_quote) >= 12 and f" {normalized_quote} " in f" {normalized_corpus} ":
         return True, "exact_match"
     if len(quote_words) < 4:
         return False, "ungrounded_quote"
@@ -307,7 +360,7 @@ def verify_quote_in_corpus(quote: str, corpus: str) -> tuple[bool, str]:
     quote_ngrams = Counter(zip(quote_words, quote_words[1:], quote_words[2:], quote_words[3:]))
     corpus_ngrams = Counter(zip(corpus_words, corpus_words[1:], corpus_words[2:], corpus_words[3:]))
     overlap = sum((quote_ngrams & corpus_ngrams).values()) / quote_ngrams.total()
-    if overlap >= 0.70:
+    if overlap >= 0.70 and _quantities_agree(quote_words, corpus_words):
         return True, "ngram_overlap"
     return False, "ungrounded_quote"
 
@@ -380,7 +433,7 @@ def export_raw_claim_findings(
         if not claim:
             continue
         score = decision.get("decision_value")
-        findings.append({
+        finding = {
             "source_uid": _field(item, "source_uid"),
             "source_kind": _field(item, "source_kind"),
             "source_version": _field(item, "source_version"),
@@ -390,10 +443,19 @@ def export_raw_claim_findings(
             "limits": _text(decision.get("limits")),
             "decision_value": score if _valid_score(score) else None,
             "audit_verdict": _text(decision.get("audit_verdict")) or None,
-            "audit_status": _text(decision.get("audit_status")) or None,
+            "audit_status": (
+                "needs_review"
+                if decision.get("audit_status") == "verified"
+                and decision.get("vault_outcome") == "needs_review"
+                else _text(decision.get("audit_status")) or None
+            ),
             "grounding_passed": decision.get("grounding_passed") is True,
             "quarantine_reason": _text(decision.get("quarantine_reason")) or None,
             "concept_id": (_text(decision.get("target_concept_id"))
                            or _text(decision.get("concept_id")) or None),
-        })
+        }
+        for field in ("vault_outcome", "vault_reason"):
+            if field in decision:
+                finding[field] = decision[field]
+        findings.append(finding)
     return findings

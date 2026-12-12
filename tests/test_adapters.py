@@ -1,4 +1,5 @@
 from dataclasses import FrozenInstanceError, asdict
+from http.client import IncompleteRead
 from io import BytesIO
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from grounded_kg.adapters import (
+    AdapterRequestError,
     BioRxivAdapter,
     PubMedAdapter,
     load_fixture,
@@ -65,6 +67,28 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             item.title = "changed"
 
+    def test_pubmed_doi_ignores_references(self):
+        xml = PUBMED_XML.replace(
+            "<PubmedData>",
+            '<PubmedData><ReferenceList><Reference><ArticleIdList>'
+            '<ArticleId IdType="doi">10.1101/reference</ArticleId>'
+            '</ArticleIdList></Reference></ReferenceList>',
+        ).replace(
+            "</Article>",
+            '<ELocationID EIdType="doi" ValidYN="N">10.1101/invalid</ELocationID>'
+            '<ELocationID EIdType="doi">10.1101/location</ELocationID></Article>',
+        )
+        item, = parse_pubmed_efetch_xml(xml)
+        self.assertEqual(item.metadata["doi"], "10.1101/example")
+
+        xml = xml.replace('<ArticleId IdType="doi">10.1101/example</ArticleId>', "")
+        item, = parse_pubmed_efetch_xml(xml)
+        self.assertEqual(item.metadata["doi"], "10.1101/location")
+
+        xml = xml.replace('<ELocationID EIdType="doi">10.1101/location</ELocationID>', "")
+        item, = parse_pubmed_efetch_xml(xml)
+        self.assertNotIn("doi", item.metadata)
+
     def test_parse_biorxiv_and_fixture(self):
         item, = parse_biorxiv_payload({"collection": [preprint()]}, server="medRxiv")
         self.assertEqual(item.source_uid, "doi:10.1101/example@v2")
@@ -97,6 +121,29 @@ class AdapterTests(unittest.TestCase):
         fetch_request = urlopen.call_args.args[0]
         self.assertEqual(parse_qs(fetch_request.data.decode())["id"], ["12345"])
         sleep.assert_called_once_with(2.0)
+
+    @patch("grounded_kg.adapters.time.sleep")
+    @patch("grounded_kg.adapters.urlopen")
+    def test_retry_incomplete_and_interrupted_responses(self, urlopen, sleep):
+        class InterruptedResponse(BytesIO):
+            def read(self):
+                raise IncompleteRead(b"partial", 1)
+
+        urlopen.side_effect = [
+            InterruptedResponse(), ConnectionResetError(), TimeoutError(),
+            BytesIO(b"<eSearchResult />"),
+        ]
+        adapter = PubMedAdapter(min_interval_seconds=0, retries=3)
+        self.assertEqual(adapter.fetch("test"), [])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1.0, 2.0])
+
+    @patch("grounded_kg.adapters.urlopen")
+    def test_final_transport_error_has_controlled_message(self, urlopen):
+        urlopen.side_effect = TimeoutError("raw transport detail")
+        adapter = PubMedAdapter(min_interval_seconds=0, retries=0)
+        with self.assertRaisesRegex(AdapterRequestError, r"^HTTP request failed \(TimeoutError\)$"):
+            adapter.fetch("test")
+        urlopen.assert_called_once()
 
     @patch("grounded_kg.adapters.urlopen")
     def test_biorxiv_filter_pagination_and_doi(self, urlopen):

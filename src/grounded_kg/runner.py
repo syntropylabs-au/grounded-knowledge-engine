@@ -12,13 +12,15 @@ import os
 from pathlib import Path
 import shlex
 import sqlite3
+import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+from types import SimpleNamespace
 from typing import Any
 from xml.etree.ElementTree import ParseError
 
 from . import __version__, db
-from .adapters import BioRxivAdapter, CanonicalSourceItem, PubMedAdapter, load_fixture_items
+from .adapters import AdapterRequestError, BioRxivAdapter, CanonicalSourceItem, PubMedAdapter, load_fixture_items
 from .embed import NullEmbedder, OllamaEmbedder, OpenAICompatibleEmbedder, hybrid_match_concepts
 from .judge import (
     DeterministicFixtureJudge,
@@ -67,7 +69,7 @@ def _source_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--sources", type=_sources, default=("pubmed", "biorxiv"),
                         help="comma-separated live sources (default: pubmed,biorxiv)")
     parser.add_argument("--max-items", type=_nonnegative, default=20,
-                        help="maximum number of sources to load (default: 20)")
+                        help="maximum number of new or retryable sources (default: 20)")
 
 
 def _vault_options(parser: argparse.ArgumentParser) -> None:
@@ -121,33 +123,52 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _live_items(query: str, sources: tuple[str, ...], max_items: int) -> list[CanonicalSourceItem]:
+def _source_key(item):
+    return item.source_uid, item.source_version
+
+
+def _queue_window(items, max_items, done):
+    """Keep the distinct versions encountered while filling the pending-source limit."""
+    selected = []
+    seen = set()
+    pending = 0
+    for item in items:
+        if pending == max_items:
+            break
+        key = _source_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append(item)
+        pending += key not in done
+    return selected, pending
+
+
+def _live_items(query: str, sources: tuple[str, ...], max_items: int, done=frozenset()) -> list[CanonicalSourceItem]:
     if not query.strip():
         raise ValueError("query must contain text")
     if max_items == 0:
         return []
-    batches = []
-    for source in sources:
-        adapter = PubMedAdapter() if source == "pubmed" else BioRxivAdapter(server=source)
-        batches.append(adapter.fetch(query, max_items=max_items))
-    selected = []
-    seen = set()
-    for group in zip_longest(*batches):
-        for item in group:
-            if item is None or item.source_uid in seen:
-                continue
-            seen.add(item.source_uid)
-            selected.append(item)
-            if len(selected) == max_items:
-                return selected
-    return selected
+    adapters = [PubMedAdapter() if source == "pubmed" else BioRxivAdapter(server=source)
+                for source in sources]
+    fetch_limit = max_items
+    batches = [adapter.fetch(query, max_items=fetch_limit) for adapter in adapters]
+    while True:
+        interleaved = (item for group in zip_longest(*batches) for item in group if item is not None)
+        selected, pending = _queue_window(interleaved, max_items, done)
+        if pending == max_items or all(len(batch) < fetch_limit for batch in batches):
+            return selected
+        larger_limit = fetch_limit * 2
+        batches = [adapter.fetch(query, max_items=larger_limit) if len(batch) >= fetch_limit else batch
+                   for adapter, batch in zip(adapters, batches, strict=True)]
+        fetch_limit = larger_limit
 
 
-def _load_queue(args: argparse.Namespace) -> tuple[list[CanonicalSourceItem], dict]:
+def _load_queue(args: argparse.Namespace, done) -> tuple[list[CanonicalSourceItem], dict]:
     if args.fixture is not None:
         items, decisions = load_fixture_items(args.fixture)
-        return items[:args.max_items], decisions
-    return _live_items(args.query, args.sources, args.max_items), {}
+        return _queue_window(items, args.max_items, done)[0], decisions
+    return _live_items(args.query, args.sources, args.max_items, done), {}
 
 
 def _build_judge(args: argparse.Namespace, fixture_decisions: dict) -> tuple[str, Any]:
@@ -202,48 +223,94 @@ def _write_json(path: Path, value: Any) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
-def _save_source(
-    conn: sqlite3.Connection,
-    item: CanonicalSourceItem,
-    status: str,
-    decisions: list[dict[str, Any]],
-    *,
-    error_detail: str = "",
-) -> None:
+def _claim_source(conn, item):
     conn.execute(
         """
         INSERT INTO sources (
             source_uid, source_kind, source_version, license, title, journal_or_server,
-            authors_json, published_at, url, status, decisions_json, error_detail, processed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(source_uid) DO UPDATE SET
-            source_kind = excluded.source_kind, source_version = excluded.source_version,
+            authors_json, published_at, url, status, processed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?)
+        ON CONFLICT(source_uid, source_version) DO UPDATE SET
+            source_kind = excluded.source_kind,
             license = excluded.license, title = excluded.title,
             journal_or_server = excluded.journal_or_server, authors_json = excluded.authors_json,
             published_at = excluded.published_at, url = excluded.url, status = excluded.status,
-            decisions_json = excluded.decisions_json, error_detail = excluded.error_detail,
+            decisions_json = '[]', error_detail = '',
             processed_at = excluded.processed_at
-        WHERE sources.status NOT IN ('ok', 'skipped_empty', 'skipped_screen')
         """,
         (item.source_uid, item.source_kind, item.source_version, item.license, item.title,
          item.journal_or_server, _json_text(item.authors), item.published_at, item.url,
-         status, _json_text(decisions), error_detail, _timestamp()),
+         _timestamp()),
     )
 
 
-def _process_source(vault_dir, conn, item, judge, embed_fn):
-    if not item.corpus_text.strip():
-        _save_source(conn, item, "skipped_empty", [])
-        return {}
-    # Register provenance before any contribution can reference this source.
-    _save_source(conn, item, "error", [], error_detail="Processing incomplete")
-    query = "\n".join((item.title, item.summary_text or item.corpus_text))
-    candidates = hybrid_match_concepts(conn, query, embed_fn=embed_fn)
-    routed = distill_and_route(item, candidates, judge=judge)
-    audited = audit_grounding(item, routed)
-    stats = apply_decisions_to_vault(vault_dir, conn, item, audited, embed_fn=embed_fn)
-    _save_source(conn, item, "ok" if audited else "skipped_screen", audited)
-    return stats
+def _source_record(conn, key):
+    return conn.execute(
+        "SELECT * FROM sources WHERE source_uid = ? AND source_version = ?", key,
+    ).fetchone()
+
+
+def _save_source_result(conn, key, status, decisions=(), *, error_detail=""):
+    conn.execute(
+        """UPDATE sources SET status = ?, decisions_json = ?, error_detail = ?, processed_at = ?
+           WHERE source_uid = ? AND source_version = ?""",
+        (status, _json_text(decisions), error_detail, _timestamp(), *key),
+    )
+
+
+def _source_error(exc, judge_name):
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"{judge_name} judge exited with status {exc.returncode}"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"{judge_name} judge timed out after {exc.timeout} seconds"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _process_source(vault_dir, conn, item, judge, embed_fn, *, judge_name):
+    key = _source_key(item)
+    # Hold the claim in the write transaction so process death releases it. Commit
+    # the audited decisions before any Markdown writes, which can survive rollback.
+    with db.write_transaction(conn):
+        row = _source_record(conn, key)
+        if row is not None and row["status"] in (*db.TERMINAL_SOURCE_STATUSES, "in_progress"):
+            return None, ""
+        if row is None or row["status"] != "audited":
+            _claim_source(conn, item)
+            if not item.corpus_text.strip():
+                _save_source_result(conn, key, "skipped_empty")
+                return {}, ""
+            try:
+                query = "\n".join((item.title, item.summary_text or item.corpus_text))
+                candidates = hybrid_match_concepts(conn, query, embed_fn=embed_fn)
+                routed = distill_and_route(item, candidates, judge=judge)
+                audited = audit_grounding(item, routed)
+            except Exception as exc:
+                error = _source_error(exc, judge_name)
+                _save_source_result(conn, key, "error", error_detail=error)
+                return {}, error
+            _save_source_result(conn, key, "audited" if audited else "skipped_screen", audited)
+            if not audited:
+                return {}, ""
+
+    with db.write_transaction(conn):
+        row = _source_record(conn, key)
+        if row["status"] != "audited":
+            return None, ""
+        audited = json.loads(row["decisions_json"])
+        outcomes = []
+        try:
+            with db.write_transaction(conn):
+                stats = apply_decisions_to_vault(
+                    vault_dir, conn, SimpleNamespace(**dict(row)), audited,
+                    embed_fn=embed_fn, outcomes=outcomes,
+                )
+                decisions = [dict(decision, **outcome) for decision, outcome in zip(audited, outcomes, strict=True)]
+                _save_source_result(conn, key, "ok", decisions)
+        except Exception as exc:
+            error = _source_error(exc, judge_name)
+            _save_source_result(conn, key, "audited", audited, error_detail=error)
+            return {}, error
+    return stats, ""
 
 
 def _finish_run(conn, run_id, summary) -> None:
@@ -262,22 +329,29 @@ def _finish_run(conn, run_id, summary) -> None:
 
 def _claim_findings(conn, items):
     findings = []
-    seen = set()
-    for item in items:
-        if item.source_uid in seen:
+    for key in dict.fromkeys(map(_source_key, items)):
+        row = _source_record(conn, key)
+        if row is None or row["status"] != "ok":
             continue
-        seen.add(item.source_uid)
-        row = conn.execute(
-            "SELECT decisions_json FROM sources WHERE source_uid = ? AND status = 'ok'",
-            (item.source_uid,),
-        ).fetchone()
-        if row is not None:
-            findings.extend(export_raw_claim_findings(item, json.loads(row["decisions_json"])))
+        decisions = json.loads(row["decisions_json"])
+        for decision in decisions:
+            if decision.get("audit_status") != "verified" or "vault_outcome" in decision:
+                continue
+            # Older decisions have a grounding verdict but no application result.
+            concept_id = decision.get("target_concept_id") or decision.get("concept_id")
+            if concept_id and db.contribution_exists(
+                conn, concept_id, key[0], decision.get("claim_summary"), source_version=key[1],
+            ):
+                decision.update(vault_outcome="applied", vault_reason="contribution_receipt")
+            else:
+                decision.update(vault_outcome="needs_review", vault_reason="application_outcome_unrecorded")
+        findings.extend(export_raw_claim_findings(dict(row), decisions))
     return findings
 
 
 def _run(args: argparse.Namespace, conn: sqlite3.Connection) -> dict[str, Any]:
-    items, fixture_decisions = _load_queue(args)
+    processed = db.load_processed_source_keys(conn)
+    items, fixture_decisions = _load_queue(args, processed)
     judge_name, judge = _build_judge(args, fixture_decisions)
     embedder = _build_embedder(args)
     embed_fn = None if isinstance(embedder, NullEmbedder) else embedder.embed
@@ -292,20 +366,19 @@ def _run(args: argparse.Namespace, conn: sqlite3.Connection) -> dict[str, Any]:
                    sources_already_processed=0, errors=0, status="ok", notes="")
     try:
         index_existing_vault(args.vault_dir, conn, embed_fn=embed_fn)
-        processed = db.load_processed_source_uids(conn)
         for item in items:
-            if item.source_uid in processed:
+            if _source_key(item) in processed:
+                summary["sources_already_processed"] += 1
+                continue
+            stats, error = _process_source(args.vault_dir, conn, item, judge, embed_fn, judge_name=judge_name)
+            if stats is None:
                 summary["sources_already_processed"] += 1
                 continue
             summary["sources_processed"] += 1
-            try:
-                stats = _process_source(args.vault_dir, conn, item, judge, embed_fn)
-            except Exception as exc:
-                _save_source(conn, item, "error", [], error_detail=f"{type(exc).__name__}: {exc}")
+            if error:
                 summary["errors"] += 1
-                print(f"{item.source_uid}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                print(f"{item.source_uid}: {error}", file=sys.stderr)
                 continue
-            processed.add(item.source_uid)
             for key in RUN_COUNTERS[1:]:
                 summary[key] += stats.get(key, 0)
 
@@ -343,18 +416,19 @@ def main(argv: list[str] | None = None) -> int:
                     embed_fn = None if isinstance(embedder, NullEmbedder) else embedder.embed
                     result = index_existing_vault(args.vault_dir, conn, embed_fn=embed_fn)
                 elif args.command == "preview-queue":
-                    items, _ = _load_queue(args)
-                    done = db.load_processed_source_uids(conn)
-                    queued = {item.source_uid: item for item in items if item.source_uid not in done}
+                    done = db.load_processed_source_keys(conn)
+                    items, _ = _load_queue(args, done)
+                    queued = [item for item in items if _source_key(item) not in done]
                     result = {"queued": len(queued), "items": [
-                        {"source_uid": item.source_uid, "title": item.title, "url": item.url}
-                        for item in queued.values()
+                        {"source_uid": item.source_uid, "source_version": item.source_version,
+                         "title": item.title, "url": item.url}
+                        for item in queued
                     ]}
                 elif args.command == "rebuild-indexes":
                     result = rebuild_indexes(args.vault_dir, conn)
                 else:
                     result = _run(args, conn)
-    except (OSError, ValueError, sqlite3.Error, ParseError) as exc:
+    except (AdapterRequestError, OSError, ValueError, sqlite3.Error, ParseError) as exc:
         print(f"grounded-kg: {exc}", file=sys.stderr)
         return 1
     print(_json_text(result))

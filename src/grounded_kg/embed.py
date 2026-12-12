@@ -6,7 +6,9 @@ import math
 import re
 import sqlite3
 from typing import Protocol
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from .http_utils import open_http
 
 
 class Embedder(Protocol):
@@ -24,11 +26,13 @@ def _post_json(url: str, payload: dict, headers: dict[str, str], timeout: float)
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", **headers},
     )
-    with urlopen(request, timeout=timeout) as response:
+    with open_http(request, timeout=timeout) as response:
         return json.load(response)
 
 
 class OpenAICompatibleEmbedder:
+    provider = "openai-compatible"
+
     def __init__(
         self, base_url: str, model: str, *, api_key: str | None = None, timeout: float = 30,
     ):
@@ -45,6 +49,8 @@ class OpenAICompatibleEmbedder:
 
 
 class OllamaEmbedder:
+    provider = "ollama"
+
     def __init__(
         self, model: str = "nomic-embed-text", *, base_url: str = "http://127.0.0.1:11434",
         timeout: float = 30,
@@ -56,6 +62,14 @@ class OllamaEmbedder:
     def embed(self, text: str) -> list[float]:
         response = _post_json(self.url, {"model": self.model, "prompt": text}, {}, self.timeout)
         return response["embedding"]
+
+
+def embedding_identity(embed_fn: Callable | None) -> str | None:
+    """Identify the vector space of a built-in embedding callable."""
+    embedder = getattr(embed_fn, "__self__", None)
+    if isinstance(embedder, (OpenAICompatibleEmbedder, OllamaEmbedder)):
+        return json.dumps([embedder.provider, embedder.model], separators=(",", ":"))
+    return None
 
 
 def _unit_vector(vector: object) -> tuple[float, ...]:
@@ -132,8 +146,11 @@ def hybrid_match_concepts(
 
     if query_vector:
         fields = ("concept_id", "title", "core_idea", "body", "embedding_json")
-        candidates = conn.execute(f"SELECT {', '.join(fields)} FROM concepts").fetchall()
-        vectors = [_stored_vector(row[4]) for row in candidates]
+        candidates = conn.execute(
+            f"SELECT {', '.join(fields)}, embedding_identity FROM concepts"
+        ).fetchall()
+        identity = embedding_identity(embed_fn)
+        vectors = [_stored_vector(row[4]) if row[5] == identity else () for row in candidates]
         if any(len(vector) == len(query_vector) for vector in vectors):
             results = []
             for row, vector in zip(candidates, vectors, strict=True):

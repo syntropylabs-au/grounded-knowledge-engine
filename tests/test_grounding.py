@@ -1,6 +1,9 @@
 import json
+import subprocess
 import sys
+import traceback
 import unittest
+from unittest.mock import patch
 
 from grounded_kg.judge import (
     DeterministicFixtureJudge,
@@ -58,6 +61,37 @@ class GroundingTests(unittest.TestCase):
         self.assertEqual(audited["quote_match_method"], "ngram_overlap")
         self.assertEqual(verify_quote_in_corpus("test chamber range", self.item["corpus_text"]),
                          (True, "exact_match"))
+
+    def test_exact_quote_requires_whole_tokens(self):
+        for quote, corpus in (
+            ("estimated reaction", "underestimated reaction"),
+            ("estimated reaction", "estimated reactions"),
+            ("5 points below baseline", "-5 points below baseline"),
+            ("the exact reading reached 5", "the exact reading reached 5%"),
+        ):
+            with self.subTest(quote=quote, corpus=corpus):
+                self.assertEqual(verify_quote_in_corpus(quote, corpus), (False, "ungrounded_quote"))
+        self.assertEqual(
+            verify_quote_in_corpus(
+                "Temperature was <= - 5 % below baseline",
+                "TEMPERATURE was ≤ −5% below baseline.",
+            ),
+            (True, "exact_match"),
+        )
+
+    def test_approximate_quote_requires_matching_measurements_in_context(self):
+        prefix = "After repeated calibration runs the carefully monitored "
+        suffix = (
+            " below the recorded baseline throughout every trial in the test chamber "
+            "and the control apparatus remained stable throughout the entire inspection."
+        )
+        corpus = prefix + "reading stayed <= -5%" + suffix + " A different instrument recorded plus 5%."
+        for measurement in ("< -5%", ">= -5%", "= -5%", "<= +5%", "<= 5%", "<= -5", "<= -6%", ""):
+            quote = prefix + "reading stayed " + measurement + suffix
+            with self.subTest(measurement=measurement):
+                self.assertEqual(verify_quote_in_corpus(quote, corpus), (False, "ungrounded_quote"))
+        quote = corpus.replace("entire inspection", "full inspection")
+        self.assertEqual(verify_quote_in_corpus(quote, corpus), (True, "ngram_overlap"))
 
     def test_quote_outside_corpus_cannot_pass(self):
         self.item["summary_text"] = "The device was deemed safe for unrestricted use."
@@ -162,6 +196,31 @@ class GroundingTests(unittest.TestCase):
         routed, = distill_and_route(self.item, [], judge=SubprocessCLIBackend(command))
         self.assertEqual(routed["action"], "skip_redundant")
 
+    def test_subprocess_failures_expose_only_backend_and_status_or_timeout(self):
+        command = ["some-cli", "example-command-argument"]
+        for failure, message in (
+            (subprocess.CalledProcessError(
+                7, command, output="example-stdout", stderr="example-stderr",
+            ), "SubprocessCLIBackend exited with status 7"),
+            (subprocess.TimeoutExpired(
+                command, 3, output="example-stdout", stderr="example-stderr",
+            ), "SubprocessCLIBackend timed out after 3 seconds"),
+        ):
+            with self.subTest(failure=type(failure)), patch(
+                "grounded_kg.judge.subprocess.run", side_effect=failure,
+            ):
+                try:
+                    SubprocessCLIBackend(command, timeout=3).judge(self.item, [])
+                except RuntimeError as error:
+                    self.assertEqual(str(error), message)
+                    self.assertIsNone(error.__context__)
+                    self.assertIsNone(error.__cause__)
+                    formatted = "".join(traceback.format_exception(error))
+                    for marker in (*command, "example-stdout", "example-stderr"):
+                        self.assertNotIn(marker, formatted)
+                else:
+                    self.fail("Backend failure did not propagate")
+
     def test_raw_claim_export_is_json_ready_and_retains_audit_status(self):
         findings = export_raw_claim_findings(self.item, [
             self.audit(),
@@ -175,3 +234,16 @@ class GroundingTests(unittest.TestCase):
         self.assertEqual(verified["evidence_quote"], self.decision["evidence_quote"])
         self.assertIs(verified["grounding_passed"], True)
         self.assertEqual(quarantined["quarantine_reason"], "ungrounded_quote")
+
+    def test_claim_export_preserves_grounding_when_vault_needs_review(self):
+        decision = {
+            **self.audit(),
+            "vault_outcome": "needs_review",
+            "vault_reason": "unknown_target",
+        }
+        finding, = export_raw_claim_findings(self.item, [decision])
+        self.assertEqual(finding["audit_status"], "needs_review")
+        self.assertEqual(finding["audit_verdict"], "verified")
+        self.assertIs(finding["grounding_passed"], True)
+        self.assertEqual(finding["vault_outcome"], "needs_review")
+        self.assertEqual(finding["vault_reason"], "unknown_target")
