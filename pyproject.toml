@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grounded-knowledge-engine"
+version = "0.1.0"
+description = "Build evidence-grounded Markdown knowledge bases from biomedical abstracts."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{name = "Andrew Sutherland", email = "andrewprsutherland@gmail.com"}]
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+grounded-kg = "grounded_kg.runner:main"
+
+[project.urls]
+Repository = "https://github.com/syntropylabs-au/grounded-knowledge-engine"
+
+[tool.setuptools.packages.find]
+where = ["src"]

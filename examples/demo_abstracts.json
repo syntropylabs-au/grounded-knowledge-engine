@@ -1,0 +1,163 @@
+{
+  "items": [
+    {
+      "source_uid": "pmid:12193650",
+      "source_kind": "pubmed",
+      "source_version": "1",
+      "title": "Sleep forms memory for finger skills.",
+      "journal_or_server": "Proceedings of the National Academy of Sciences",
+      "published_at": "2002-09-03",
+      "authors": ["Stefan Fischer", "Manfred Hallschmid", "Anna Lisa Elsner", "Jan Born"],
+      "summary_text": "The authors compared retention of a practiced finger-to-thumb sequence after sleep and wakefulness. The sleep group improved in both speed and accuracy, with gains specific to the practiced order.",
+      "corpus_text": "sleep after practice enhanced speed of sequence performance on average by 33.5% and reduced error rate by 30.1%",
+      "url": "https://pubmed.ncbi.nlm.nih.gov/12193650/",
+      "license": "PubMed Abstract",
+      "metadata": {"corpus_kind": "abstract excerpt", "doi": "10.1073/pnas.182178199"}
+    },
+    {
+      "source_uid": "pmid:16339020",
+      "source_kind": "pubmed",
+      "source_version": "1",
+      "title": "Motor memory consolidation in sleep shapes more effective neuronal representations.",
+      "journal_or_server": "The Journal of Neuroscience",
+      "published_at": "2005-12-07",
+      "authors": ["Stefan Fischer", "Matthias F Nitschke", "Uwe H Melchert", "Christian Erdmann", "Jan Born"],
+      "summary_text": "The investigators used functional MRI during a finger-sequence training task and again at retest. The group that slept after training improved and showed a redistribution of activity in the brain.",
+      "corpus_text": "Posttraining sleep, but not sleep deprivation, led to improved motor skill performance at retrieval.",
+      "url": "https://pubmed.ncbi.nlm.nih.gov/16339020/",
+      "license": "PubMed Abstract",
+      "metadata": {"corpus_kind": "abstract excerpt", "doi": "10.1523/JNEUROSCI.1743-05.2005"}
+    },
+    {
+      "source_uid": "doi:10.1101/2022.11.29.518200@v1",
+      "source_kind": "biorxiv",
+      "source_version": "1",
+      "title": "Clustering and temporal organization of sleep spindles underlie motor memory consolidation",
+      "journal_or_server": "biorxiv",
+      "published_at": "2022-11-29",
+      "authors": ["Arnaud Boutin", "Ella Gabitov", "Basile Pinsard", "Arnaud Boré", "Julie Carrier", "Julien Doyon"],
+      "summary_text": "This preprint examines the timing of sleep spindles after a motor learning task and its relationship to memory consolidation.",
+      "corpus_text": "This preprint examines the timing of sleep spindles after a motor learning task and its relationship to memory consolidation.",
+      "url": "https://www.biorxiv.org/content/10.1101/2022.11.29.518200v1",
+      "license": "",
+      "metadata": {"corpus_kind": "adapted demo summary", "doi": "10.1101/2022.11.29.518200"}
+    },
+    {
+      "source_uid": "doi:10.1101/2022.11.29.518200@v2",
+      "source_kind": "biorxiv",
+      "source_version": "2",
+      "title": "Clustering and temporal organization of sleep spindles underlie motor memory consolidation",
+      "journal_or_server": "biorxiv",
+      "published_at": "2023-02-07",
+      "authors": ["Arnaud Boutin", "Ella Gabitov", "Basile Pinsard", "Arnaud Boré", "Julie Carrier", "Julien Doyon"],
+      "summary_text": "Overnight EEG and fMRI recordings showed clustered spindles in two stages of non-REM sleep. An association with improved performance on the previously learned sequence appeared in stage N2.",
+      "corpus_text": "However, the clustering of spindles in trains is related to motor memory consolidation during NREM2 sleep only.",
+      "url": "https://www.biorxiv.org/content/10.1101/2022.11.29.518200v2",
+      "license": "CC-BY-ND 4.0",
+      "metadata": {"corpus_kind": "abstract excerpt", "doi": "10.1101/2022.11.29.518200"}
+    },
+    {
+      "source_uid": "pmid:19884499",
+      "source_kind": "pubmed",
+      "source_version": "1",
+      "title": "Learning by observation requires an early sleep window.",
+      "journal_or_server": "Proceedings of the National Academy of Sciences",
+      "published_at": "2009-11-10",
+      "authors": ["Ysbrand D van der Werf", "Eliane J A A van der Helm", "Derk-Jan S Schoonheim", "Eus J W van Someren"],
+      "summary_text": "Participants watched a motor sequence and were tested on it after either early or delayed sleep. Performance gains were observed in the early-sleep condition.",
+      "corpus_text": "Moreover, the consolidation of this transfer requires an early sleep window.",
+      "url": "https://pubmed.ncbi.nlm.nih.gov/19884499/",
+      "license": "PubMed Abstract",
+      "metadata": {"corpus_kind": "abstract excerpt"}
+    },
+    {
+      "source_uid": "pmid:25618616",
+      "source_kind": "pubmed",
+      "source_version": "1",
+      "title": "Sleep-dependent motor memory consolidation in older adults depends on task demands.",
+      "journal_or_server": "Neurobiology of Aging",
+      "published_at": "2015-03",
+      "authors": ["Christel Gudberg", "Katharina Wulff", "Heidi Johansen-Berg"],
+      "summary_text": "Older adults improved after sleep on a whole-hand learning task. The older group showed no comparable improvement on a task requiring individual finger movements.",
+      "corpus_text": "movements were performed with the whole hand, sleep-dependent motor improvement was observed in older adults.",
+      "url": "https://pubmed.ncbi.nlm.nih.gov/25618616/",
+      "license": "PubMed Abstract",
+      "metadata": {"corpus_kind": "abstract excerpt", "doi": "10.1016/j.neurobiolaging.2014.12.014"}
+    }
+  ],
+  "decisions": {
+    "pmid:12193650": [
+      {
+        "action": "create_concept",
+        "concept_id": "sleep-and-motor-memory",
+        "title": "Sleep and motor memory",
+        "core_idea": "Sleep after practice can support consolidation of a learned motor sequence.",
+        "topics": ["Sleep", "Motor learning"],
+        "claim_summary": "Post-practice sleep improved finger-sequence speed and reduced errors in the study.",
+        "evidence_quote": "sleep after practice enhanced speed of sequence performance on average by 33.5% and reduced error rate by 30.1%",
+        "limits": "The result concerns a specific practiced sequence under the study's retention conditions.",
+        "decision_value": 9.1,
+        "audit_verdict": "passed"
+      }
+    ],
+    "pmid:16339020": [
+      {
+        "action": "merge_evidence",
+        "target_concept_id": "sleep-and-motor-memory",
+        "claim_summary": "Participants who slept after training showed better motor performance at retest.",
+        "evidence_quote": "Posttraining sleep, but not sleep deprivation, led to improved motor skill performance at retrieval.",
+        "limits": "The comparison used a finger-sequence task and included a sleep deprivation condition.",
+        "decision_value": 7.8,
+        "audit_verdict": "passed"
+      }
+    ],
+    "doi:10.1101/2022.11.29.518200@v1": [
+      {
+        "action": "create_concept",
+        "concept_id": "sleep-spindle-timing",
+        "title": "Sleep spindle timing and motor memory",
+        "core_idea": "Researchers study whether the timing of sleep spindles relates to motor memory consolidation.",
+        "topics": ["Sleep", "Electrophysiology"],
+        "claim_summary": "The first version examines sleep spindle timing in relation to consolidation after motor learning.",
+        "evidence_quote": "the timing of sleep spindles after a motor learning task and its relationship to memory consolidation",
+        "limits": "This excerpt comes from the demo's adapted summary of the preprint's research question.",
+        "decision_value": 8.4,
+        "audit_verdict": "passed"
+      }
+    ],
+    "doi:10.1101/2022.11.29.518200@v2": [
+      {
+        "action": "merge_evidence",
+        "target_concept_id": "sleep-spindle-timing",
+        "claim_summary": "The revised preprint reports a relationship between clustered spindles and consolidation during NREM2 sleep.",
+        "evidence_quote": "the clustering of spindles in trains is related to motor memory consolidation during NREM2 sleep only",
+        "limits": "The association comes from a particular motor task and does not establish causality.",
+        "decision_value": 8.2,
+        "audit_verdict": "verified"
+      }
+    ],
+    "pmid:19884499": [
+      {
+        "action": "create_concept",
+        "title": "Observation and unlimited skill transfer",
+        "core_idea": "The deliberately fabricated claim proposes unlimited transfer after observation.",
+        "topics": ["Motor learning"],
+        "claim_summary": "Observation produced perfect transfer to unrelated motor skills across age groups.",
+        "evidence_quote": "Every participant achieved perfect accuracy on the unpracticed sequence across all age groups.",
+        "limits": "This deliberately fabricated test claim must be quarantined.",
+        "decision_value": 9.0,
+        "audit_verdict": "passed"
+      }
+    ],
+    "pmid:25618616": [
+      {
+        "action": "merge_evidence",
+        "target_concept_id": "sleep-and-motor-memory",
+        "claim_summary": "Older adults improved after sleep on an adapted task using whole-hand movements.",
+        "evidence_quote": "movements were performed with the whole hand, sleep-dependent motor improvement was observed in older adults",
+        "limits": "This result concerns the adapted movement task and the study sample.",
+        "decision_value": 7.7
+      }
+    ]
+  }
+}
